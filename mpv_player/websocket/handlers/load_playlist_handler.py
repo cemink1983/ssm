@@ -23,6 +23,93 @@ class LoadPlaylistHandler:
         self.logger = logger
         self.ws_client = ws_client
     
+    async def _should_auto_play(self, items: List[Dict[str, Any]], now_uuid: Optional[str], reason: Optional[str] = None) -> bool:
+        """
+        Determine if auto-play should be triggered.
+        
+        Returns:
+            True if auto-play should happen, False otherwise
+        """
+        # Don't auto-play on skip
+        if reason == 'skip':
+            self.logger.info("[AUTO_PLAY] Skip reason - no auto-play")
+            return False
+        
+        # Don't auto-play if playlist is empty
+        if len(items) == 0 or not now_uuid:
+            self.logger.info("[AUTO_PLAY] Empty playlist or no now_playing - no auto-play")
+            return False
+        
+        # Check if already playing
+        current_play_state = getattr(self.ws_client, '_current_play_state', None)
+        current_uuid = getattr(self.ws_client._now_playing, 'now_playing_uuid', None) if hasattr(self.ws_client, '_now_playing') else None
+        
+        if current_play_state == 'PLAYING' and current_uuid == now_uuid:
+            self.logger.info("[AUTO_PLAY] Already playing this song - no auto-play needed")
+            return False
+        
+        # Check tablet pairing status
+        tablet_paired = getattr(self.ws_client, '_tablet_paired', False)
+        boot_mode = getattr(self.ws_client, '_boot_mode', False)
+        idle_locked = getattr(self.ws_client, '_idle_locked', False)
+        idle_mode = getattr(self.ws_client, '_idle_mode', 'off')
+        
+        # Auto-play conditions:
+        # 1. Tablet paired - always auto-play
+        if tablet_paired:
+            self.logger.info("[AUTO_PLAY] Tablet paired - will auto-play")
+            return True
+        
+        # 2. Not in boot mode AND not idle locked AND not in promo mode
+        if not boot_mode and not idle_locked and idle_mode != 'promo':
+            self.logger.info("[AUTO_PLAY] Normal mode - will auto-play")
+            return True
+        
+        self.logger.info(f"[AUTO_PLAY] Not auto-playing: boot_mode={boot_mode}, idle_locked={idle_locked}, idle_mode={idle_mode}, tablet_paired={tablet_paired}")
+        return False
+    
+    async def _execute_auto_play(self, items: List[Dict[str, Any]], now_uuid: str, now_id: Optional[int] = None):
+        """
+        Execute auto-play for the now_playing item.
+        """
+        # Find the now_playing item
+        target_item = None
+        for item in items:
+            item_uuid = item.get('playlist_uuid') or item.get('uuid')
+            if item_uuid == now_uuid:
+                target_item = item
+                break
+            # Also check by id if uuid not found
+            if now_id and item.get('playlist_id') == now_id:
+                target_item = item
+                break
+        
+        if not target_item:
+            self.logger.warning(f"[AUTO_PLAY] Could not find now_playing item with uuid={now_uuid}")
+            return
+        
+        url = target_item.get('url') or target_item.get('file_path')
+        if not url:
+            self.logger.warning(f"[AUTO_PLAY] No URL for item: {target_item.get('title')}")
+            return
+        
+        self.logger.info(f"[AUTO_PLAY] 🎵 Auto-playing: {target_item.get('title', 'Unknown')}")
+        
+        # Get player controller
+        player_controller = getattr(self.ws_client, 'player_controller', None)
+        if player_controller:
+            try:
+                # Use synchronous call since we're in async context
+                await player_controller.play_url_or_file(
+                    url,
+                    is_youtube=target_item.get('is_youtube', False),
+                    current_item=target_item,
+                    source="auto_play"
+                )
+                self.logger.info(f"[AUTO_PLAY] ✅ Playback initiated")
+            except Exception as e:
+                self.logger.error(f"[AUTO_PLAY] Failed to start playback: {e}")
+    
     async def handle(self, message_dict: Dict[str, Any]) -> bool:
         """
         Handle load_playlist message.
@@ -98,19 +185,34 @@ class LoadPlaylistHandler:
                     except Exception as e:
                         self.logger.warning(f"[EOF_LOCK] Failed to clear MPV property: {e}")
             
-            # 🎯 BOOT MODE: Prevent auto-play during initial connection
+            # 🎯 BOOT MODE: Handle initial connection
             if hasattr(self.ws_client, '_boot_mode') and self.ws_client._boot_mode:
-                self.logger.info("[BOOT_MODE] load_playlist received during boot mode - preventing auto-play")
-                # Apply playlist state but don't start playback
+                self.logger.info("[BOOT_MODE] load_playlist received during boot mode")
+                
+                # Apply playlist state first
                 await self._apply_playlist_state_sync_only(
                     items=items,
                     now_uuid=now_uuid,
                     now_id=now_id,
                     revision=incoming_revision
                 )
-                # Force STOPPED state
-                await self._force_stopped_state_with_lua(source="boot_mode_playlist_load")
-                return True
+                
+                # Check if tablet already paired
+                tablet_paired = getattr(self.ws_client, '_tablet_paired', False)
+                
+                if tablet_paired:
+                    self.logger.info("[BOOT_MODE] Tablet already paired - exiting boot mode and auto-playing")
+                    self.ws_client._boot_mode = False
+                    
+                    # Now auto-play the now_playing item
+                    if now_uuid and len(items) > 0:
+                        if await self._should_auto_play(items, now_uuid, data.get('reason')):
+                            await self._execute_auto_play(items, now_uuid, now_id)
+                    return True
+                else:
+                    self.logger.info("[BOOT_MODE] No tablet paired yet - staying in boot mode (no auto-play)")
+                    await self._force_stopped_state_with_lua(source="boot_mode_playlist_load")
+                    return True
 
             # 🎯 HYBRID IDLE: Mark activity if playlist has items
             if len(items) > 0 and hasattr(self.ws_client, 'mark_activity'):
@@ -128,6 +230,11 @@ class LoadPlaylistHandler:
                     data.get('reason') != 'skip'):
                     self.ws_client._idle_locked = False
                     self.logger.info(f"[IDLE_LOCK] released (reason=new_play_request)")
+                    
+                    # 🎯 AUTO-PLAY: Start playback after idle lock release
+                    if now_uuid and len(items) > 0:
+                        if await self._should_auto_play(items, now_uuid, data.get('reason')):
+                            await self._execute_auto_play(items, now_uuid, now_id)
                 else:
                     # 🎯 FIX: Process state data but block playback only
                     self.logger.info(f"[IDLE_LOCK] idle lock active: processing load_playlist state only (no playback)")
@@ -261,6 +368,23 @@ class LoadPlaylistHandler:
             # Log after execution
             if decision in ['SWITCH', 'RELOAD', 'RELOAD_FILE']:
                 self.logger.info(f"[LOAD_PLAYLIST] ✅ {decision} completed")
+            
+            # 🎯 AUTO-PLAY: Start playback if conditions are met
+            # Only auto-play if this is a normal load_playlist (not already handled by special cases)
+            if (len(items) > 0 and now_uuid and 
+                not getattr(self.ws_client, '_boot_mode', False) and
+                not getattr(self.ws_client, '_idle_locked', False) and
+                decision not in ['IGNORE', 'DEBOUNCE']):
+                
+                should_play = await self._should_auto_play(items, now_uuid, data.get('reason'))
+                
+                if should_play:
+                    # Check if not already playing
+                    current_uuid = getattr(self.ws_client._now_playing, 'now_playing_uuid', None) if hasattr(self.ws_client, '_now_playing') else None
+                    if current_uuid != now_uuid:
+                        await self._execute_auto_play(items, now_uuid, now_id)
+                    else:
+                        self.logger.info(f"[AUTO_PLAY] Already playing now_playing song, skipping")
             
             return result
             
